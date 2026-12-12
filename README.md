@@ -48,15 +48,6 @@ Close SDRuno and other SDR apps first - only one program can own the RSP.
 Sample rates are multiples of 48 kHz (2.304 - 9.216 MS/s) so the channel decimates to exactly 48 kHz.
 Defaults to 2.304 MS/s (1.536 MHz analogue bandwidth on the RSP).
 
-## Notes
-
-- **Verification status**: the DSP, GUI, decoder, recording and playback were tested end-to-end against the built-in
-  simulator, and the SDRplay driver loads the API and talks to the service. It has **not** yet been run against a
-  physical RSP (none was attached during development) - expect to shake out small issues on first real use.
-- S-meter absolute levels are approximate until calibrated with a signal generator (Device panel -> S-meter calibration).
-- Band-plan segments are approximate and for orientation only; check the current plan and your license privileges.
-- LNA state / IF gain reduction: raise the gain reduction when the red OVERLOAD warning appears.
-
 ## Layout
 
 ```
