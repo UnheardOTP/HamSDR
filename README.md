@@ -69,11 +69,6 @@ hamsdr/gui/       PySide6 + pyqtgraph interface
 
 Settings, memories and the log live in `%USERPROFILE%\.hamsdr\`.
 
-## Ideas for next
-
-Synchronous AM detector, split/RX2, rotator/CAT (Hamlib) frequency sync, WSJT-X/virtual-audio-cable hand-off for FT8,
-RSPdx/RSPduo extras, grayline/solar-data panel, callsign lookup.
-
 ## Standalone executable
 
 `.\build_exe.ps1` builds `dist\HamSDR\HamSDR.exe` with PyInstaller (add `-OneFile` for a single exe). The SDRplay API and OmniRig are *not* bundled: the target PC still needs the SDRplay API installed (and OmniRig for rig control).
