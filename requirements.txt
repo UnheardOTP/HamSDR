@@ -1,0 +1,10 @@
+numpy
+scipy
+PySide6
+pyqtgraph
+sounddevice
+# optional: generic SDR support (RTL-SDR, Airspy, HackRF, ...) via SoapySDR python bindings
+# optional: rig control through OmniRig (Windows)
+pywin32; sys_platform == "win32"
+# optional: AI noise reduction (runs on the CPU)
+onnxruntime
