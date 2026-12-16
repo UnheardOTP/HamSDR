@@ -7,7 +7,7 @@ import os
 import threading
 import time
 from PySide6.QtCore import Qt, QSize, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QIcon, QImage, QPalette, QPixmap
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QImage, QKeySequence, QPalette, QPixmap
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
                                QComboBox, QSlider, QCheckBox, QDockWidget, QGroupBox, QSpinBox,
                                QDoubleSpinBox, QPlainTextEdit, QLineEdit, QListWidget, QFileDialog,
@@ -1058,6 +1058,18 @@ class MainWindow(QMainWindow):
             tm.addAction(act)
             self._theme_actions.append(act)
         m.addSeparator()
+        self.act_full = QAction("Full screen (SDR only)", self)
+        self.act_full.setCheckable(True)
+        self.act_full.setShortcut(QKeySequence("F11"))
+        self.act_full.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        self.act_full.toggled.connect(self._set_fullscreen)
+        m.addAction(self.act_full)
+        self.addAction(self.act_full)                  # keep F11 working while the menu bar is hidden
+        self.act_full_exit = QAction(self)
+        self.act_full_exit.setShortcut(QKeySequence("Esc"))
+        self.act_full_exit.triggered.connect(lambda: self.act_full.setChecked(False) if self.act_full.isChecked() else None)
+        self.addAction(self.act_full_exit)
+        m.addSeparator()
         for d in (self.dock_dev, self.dock_rx, self.dock_disp, self.dock_spec, self.dock_mem, self.dock_rig, self.dock_dx,
                   self.dock_cw, self.dock_log):
             m.addAction(d.toggleViewAction())
@@ -1856,6 +1868,27 @@ class MainWindow(QMainWindow):
             self.rx.errors.clear()
 
     # ---- window layout ----------------------------------------------------------------------------
+    def _set_fullscreen(self, on):
+        """F11: show only the core SDR display (frequency, meter, modes, bands, spectrum/waterfall)."""
+        if on:
+            self._fs_was_max = self.isMaximized()
+            self._fs_docks = [d for d in self.findChildren(QDockWidget) if d.isVisible()]
+            for d in self._fs_docks:
+                d.hide()
+            self.menuBar().hide()
+            self.statusBar().hide()
+            self.showFullScreen()
+        else:
+            self.menuBar().show()
+            self.statusBar().show()
+            for d in getattr(self, "_fs_docks", []):
+                d.show()
+            self._fs_docks = []
+            if getattr(self, "_fs_was_max", False):
+                self.showMaximized()
+            else:
+                self.showNormal()
+
     def _restore_layout(self) -> bool:
         """Restore window size/position and which docks are open/where (saved on exit)."""
         w = self.cfg.get("window") or {}
@@ -1871,6 +1904,8 @@ class MainWindow(QMainWindow):
                               "state": base64.b64encode(bytes(self.saveState())).decode("ascii")}
 
     def closeEvent(self, e):
+        if self.act_full.isChecked():                  # restore docks/geometry so the saved layout is the normal one
+            self.act_full.setChecked(False)
         if not self.persist_device:                    # test launches (--sim) must not overwrite saved settings
             self.rx.detach()
             super().closeEvent(e)
