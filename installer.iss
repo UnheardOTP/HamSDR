@@ -29,6 +29,8 @@ WizardStyle=modern
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+; Only offered when OmniRig is not already installed. Downloaded from the author's site at install time.
+Name: "omnirig"; Description: "Download and install OmniRig (CAT rig control for Yaesu, Icom, Kenwood radios)"; GroupDescription: "Optional components:"; Check: not OmniRigInstalled
 
 [InstallDelete]
 ; Clear the previous version's libraries so stale files do not survive an upgrade.
@@ -45,16 +47,84 @@ Name: "{autodesktop}\HamSDR"; Filename: "{app}\HamSDR.exe"; AppUserModelID: "Ham
 [Run]
 Filename: "{app}\HamSDR.exe"; Description: "{cm:LaunchProgram,HamSDR}"; Flags: nowait postinstall skipifsilent
 
-; Settings, memories, logbook and recordings live in %USERPROFILE%\.hamsdr and are
+; Settings, memories and recordings live in %USERPROFILE%\.hamsdr and are
 ; deliberately left in place on uninstall.
 
 [Code]
+const
+  OmniRigUrl = 'http://www.dxatlas.com/OmniRig/Files/OmniRig.zip';
+  OmniRigSha256 = '46654ec3ba2fe9ff23a21edaa657c46e0e9867b62b254968a3c4436dd81531a8';
+  OmniRigPage = 'http://www.dxatlas.com/omnirig/';
+  SdrplayPage = 'https://www.sdrplay.com/api/';
+
+var
+  DownloadPage: TDownloadWizardPage;
+
+function OmniRigInstalled: Boolean;
+begin
+  Result := RegKeyExists(HKEY_CLASSES_ROOT, 'OmniRig.OmniRigX');
+end;
+
+procedure InitializeWizard;
+begin
+  DownloadPage := CreateDownloadPage('Downloading OmniRig', 'Please wait...', nil);
+end;
+
+procedure OpenUrl(const Url: String);
+var
+  ErrorCode: Integer;
+begin
+  ShellExec('open', Url, '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
+end;
+
+{ Downloads OmniRig.zip, unpacks it and runs OmniRig's own installer (it shows its own wizard). }
+procedure InstallOmniRig;
+var
+  Zip, Dir, Cmd: String;
+  ResultCode: Integer;
+  Ok: Boolean;
+begin
+  Ok := False;
+  Zip := ExpandConstant('{tmp}\OmniRig.zip');
+  Dir := ExpandConstant('{tmp}\OmniRig');
+  Cmd := '-NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath ''' + Zip +
+         ''' -DestinationPath ''' + Dir + ''' -Force"';
+  DownloadPage.Clear;
+  DownloadPage.Add(OmniRigUrl, 'OmniRig.zip', OmniRigSha256);
+  DownloadPage.Show;
+  try
+    try
+      DownloadPage.Download;
+      Exec('powershell.exe', Cmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      if (ResultCode = 0) and FileExists(Dir + '\OmniRigSetup.exe') then
+        Ok := Exec(Dir + '\OmniRigSetup.exe', '', Dir, SW_SHOWNORMAL, ewWaitUntilTerminated, ResultCode);
+    except
+      Ok := False;
+    end;
+  finally
+    DownloadPage.Hide;
+  end;
+  if not Ok then
+    if SuppressibleMsgBox('OmniRig could not be downloaded or installed.' + #13#10#13#10 +
+         'Open the OmniRig download page to install it manually?',
+         mbError, MB_YESNO, IDNO) = IDYES then
+      OpenUrl(OmniRigPage);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep = ssPostInstall) and
-     not FileExists(ExpandConstant('{commonpf}\SDRplay\API\x64\sdrplay_api.dll')) then
-    SuppressibleMsgBox('The SDRplay API was not found.' + #13#10#13#10 +
-      'To use an SDRplay RSP receiver, install API 3.x from sdrplay.com. ' +
-      'HamSDR will still run with the simulator and IQ file playback.',
-      mbInformation, MB_OK, IDOK);
+  if CurStep <> ssPostInstall then Exit;
+
+  if WizardIsTaskSelected('omnirig') then
+    InstallOmniRig;
+
+  { The SDRplay API is SDRplay's proprietary driver, so it is neither bundled nor downloaded
+    here. Send the user to SDRplay's own download page, where they accept its licence. }
+  if not FileExists(ExpandConstant('{commonpf}\SDRplay\API\x64\sdrplay_api.dll')) then
+    if SuppressibleMsgBox('The SDRplay API was not found.' + #13#10#13#10 +
+         'It is required for SDRplay RSP receivers (install API 3.x). HamSDR still runs ' +
+         'with the simulator and IQ file playback without it.' + #13#10#13#10 +
+         'Open the SDRplay download page now?',
+         mbInformation, MB_YESNO, IDNO) = IDYES then
+      OpenUrl(SdrplayPage);
 end;
