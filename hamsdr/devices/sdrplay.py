@@ -181,6 +181,7 @@ class SDRplayDevice(SDRDevice):
         self._cb_refs = None
         self.cur_gain_db = 0.0
         self.lna_gr = None
+        self.agc_gr = None                  # IF gain reduction the hardware AGC has settled on (dB)
         self.overloaded = False
 
     # -- API handle -------------------------------------------------------
@@ -312,6 +313,7 @@ class SDRplayDevice(SDRDevice):
                     g = params.contents.gainParams
                     self.cur_gain_db = g.currGain
                     self.lna_gr = g.lnaGRdB
+                    self.agc_gr = int(g.gRdB)
                 elif ev == EV_OVERLOAD:
                     over = params.contents.overload == 0
                     self.overloaded = over
@@ -347,7 +349,16 @@ class SDRplayDevice(SDRDevice):
     # -- controls ---------------------------------------------------------
     def _update(self, reason):
         if self._running:
-            self._chk(self.api().sdrplay_api_Update(self.dev.dev, TUNER_A, reason, 0), "Update")
+            names = {UPD_FS: "sample rate", UPD_RSP1A_BIAST: "bias-T", UPD_RSP1A_RFNOTCH: "MW/FM notch",
+                     UPD_RSP1A_DABNOTCH: "DAB notch", UPD_GR: "gain", UPD_FRF: "frequency",
+                     UPD_BW: "bandwidth", UPD_IF: "IF", UPD_AGC: "hardware AGC"}
+            ch = self.params.rxChannelA.contents
+            detail = {UPD_GR: "GR %d, LNA %d" % (ch.tunerParams.gain.gRdB, ch.tunerParams.gain.LNAstate),
+                      UPD_FRF: "%.0f Hz" % ch.tunerParams.rfFreq.rfHz,
+                      UPD_AGC: "enable %d, setpoint %d" % (ch.ctrlParams.agc.enable, ch.ctrlParams.agc.setPoint_dBfs)
+                      }.get(reason, "")
+            self._chk(self.api().sdrplay_api_Update(self.dev.dev, TUNER_A, reason, 0),
+                      "Update %s%s" % (names.get(reason, hex(reason)), " (%s)" % detail if detail else ""))
 
     def set_center(self, hz):
         self.center = hz

@@ -178,8 +178,9 @@ class MainWindow(QMainWindow):
         self.lbl_utc.setFont(QFont("Consolas", 13))
         self.lbl_local = QLabel("")
         _dim(self.lbl_local)
-        for w in (self.lbl_band, self.lbl_utc, self.lbl_local):
+        for w in (self.lbl_utc, self.lbl_local):          # the band/segment/licence line is no longer shown
             info.addWidget(w)
+        self.lbl_band.setVisible(False)
         top.addLayout(info)
         v.addLayout(top)
 
@@ -328,6 +329,7 @@ class MainWindow(QMainWindow):
         gb = QGroupBox("Device")
         g = QGridLayout(gb)
         self.cmb_dev = QComboBox()
+        self.cmb_dev.activated.connect(lambda _i: setattr(self, "_missing_dev", None))   # user picked one
         g.addWidget(self.cmb_dev, 0, 0, 1, 3)
         self.btn_start = QPushButton("Start")
         self.btn_start.setCheckable(True)
@@ -350,12 +352,14 @@ class MainWindow(QMainWindow):
 
         gb = QGroupBox("RF gain (RSP)")
         g = QGridLayout(gb)
-        g.addWidget(QLabel("IF gain reduction"), 0, 0)
+        self.lbl_gr_t = QLabel("IF gain reduction")
+        g.addWidget(self.lbl_gr_t, 0, 0)
         self.sl_gr = _slider(20, 59, self.cfg["gr"])
         self.lbl_gr = QLabel()
         g.addWidget(self.sl_gr, 0, 1)
         g.addWidget(self.lbl_gr, 0, 2)
-        g.addWidget(QLabel("LNA state"), 1, 0)
+        self.lbl_lna_t = QLabel("LNA state")
+        g.addWidget(self.lbl_lna_t, 1, 0)
         self.sl_lna = _slider(0, 9, self.cfg["lna"])
         self.lbl_lna = QLabel()
         g.addWidget(self.sl_lna, 1, 1)
@@ -366,8 +370,13 @@ class MainWindow(QMainWindow):
         n.setWordWrap(True)
         _dim(n)
         g.addWidget(n, 2, 0, 1, 3)
-        self.chk_hwagc = QCheckBox("Hardware AGC (50 Hz)")
-        self.chk_hwagc.toggled.connect(lambda on: self.rx.device and self.rx.device.set_agc(on, -50))
+        self.lbl_gain_note = n
+        self.lbl_auto_gain = QLabel("")           # shown instead of the sliders while Auto gain is on
+        _dim(self.lbl_auto_gain)
+        g.addWidget(self.lbl_auto_gain, 0, 0, 2, 3)
+        self.lbl_auto_gain.setVisible(False)
+        self.chk_hwagc = QCheckBox("Auto gain (hardware AGC + LNA)")
+        self.chk_hwagc.toggled.connect(self._hwagc_toggled)
         g.addWidget(self.chk_hwagc, 3, 0, 1, 3)
         self.chk_biast = QCheckBox("Bias-T (antenna power)")
         self.chk_biast.setToolTip("Puts DC on the antenna port - only enable for an active antenna that needs it")
@@ -427,7 +436,8 @@ class MainWindow(QMainWindow):
         gb = QGroupBox("AGC")
         g = QGridLayout(gb)
         self.cmb_agc = QComboBox()
-        self.cmb_agc.addItems(["Off", "Fast", "Med", "Slow", "Long"])
+        self.cmb_agc.addItems(["Off", "Auto", "Fast", "Med", "Slow", "Long"])
+        self.cmb_agc.setToolTip("Auto picks the speed from the mode: CW fast, SSB medium, AM slow")
         self.cmb_agc.setCurrentText(self.cfg["agc"])
         self.cmb_agc.currentTextChanged.connect(self._agc_changed)
         g.addWidget(QLabel("Speed"), 0, 0)
@@ -501,6 +511,7 @@ class MainWindow(QMainWindow):
         self.lbl_ai.setWordWrap(True)
         _dim(self.lbl_ai)
         ok, why = ainr.available()
+        self._ai_ok = ok
         if not ok:
             self.chk_ai.setEnabled(False)
             self.sl_ai.setEnabled(False)
@@ -641,6 +652,21 @@ class MainWindow(QMainWindow):
         self.chk_peak = QCheckBox("Peak hold")
         self.chk_peak.toggled.connect(lambda on: setattr(self.pan, "peak_hold", on))
         g.addWidget(self.chk_peak, 4, 0, 1, 3)
+        g.addWidget(QLabel("Noise clip"), 5, 0)
+        self.sl_clip = _slider(0, 20, int(self.cfg.get("noise_clip_db", 3)))
+        self.sl_clip.setToolTip("Flattens the noise onto a clean baseline so only signals stand up, like a transceiver\n"
+                                "scope.  The handle beside the spectrum marks the baseline.  0 = show all the noise.")
+        self.lbl_clip = QLabel("")
+        self.lbl_clip.setMinimumWidth(34)
+        self.sl_clip.valueChanged.connect(self._clip_changed)
+        g.addWidget(self.sl_clip, 5, 1)
+        g.addWidget(self.lbl_clip, 5, 2)
+        self._clip_changed(self.sl_clip.value())
+        self.chk_gpu = QCheckBox("GPU-accelerated display")
+        self.chk_gpu.setToolTip("Draws the spectrum and waterfall on the graphics card with smoother, anti-aliased\n"
+                                "lines.  Off by default - turn it on if the display feels slow on a big window.")
+        self.chk_gpu.toggled.connect(self._gpu_toggled)
+        g.addWidget(self.chk_gpu, 6, 0, 1, 3)
         f.addWidget(gb)
 
         # -- averaging -----------------------------------------------------------------------
@@ -730,6 +756,9 @@ class MainWindow(QMainWindow):
                                  "You can also drag the divider above the band strip.")
         self.sp_split.valueChanged.connect(lambda v: self.pan.set_split(v))
         self.pan.splitChanged.connect(self._split_dragged)
+        self.pan.levelsTracked.connect(self._levels_tracked)
+        self.pan.wfTracked.connect(self._wf_tracked)
+        self.pan.baseDragged.connect(self._base_dragged)
         g.addWidget(self.sp_split, 0, 1)
         f.addWidget(gb)
         f.addStretch(1)
@@ -1053,6 +1082,8 @@ class MainWindow(QMainWindow):
         self.rx.view_center = self.rx.lo
         self.pan.set_split(int(self.cfg["split"]))
         self.pan.set_levels(self.cfg["ref_db"], self.cfg["range_db"])
+        self.pan.set_base_frac(self.cfg.get("base_frac"))
+        self.pan.set_wf_offsets(self.cfg.get("wf_off"))
         self.pan.set_wf_levels(self.sp_wmin.value(), self.sp_wmax.value())
         self._gain_changed()
         self.set_mode(self.mode, retune=False)
@@ -1062,6 +1093,9 @@ class MainWindow(QMainWindow):
         if self.cfg["ai_nr"]["enabled"] and self.chk_ai.isEnabled():
             self.chk_ai.setChecked(True)
         self._restore_controls()
+        for chk in (self.chk_hwagc, self.chk_nb, self.chk_nr, self.chk_notch_m, self.chk_ai):
+            chk.toggled.connect(self._sync_dependent)
+        self._sync_dependent()
 
     # controls that are saved on exit and restored here: (config key, widget attribute, kind)
     _PERSISTED = (("muted", "chk_mute", "check"), ("squelch", "sl_sq", "value"), ("manual_gain", "sl_mg", "value"),
@@ -1069,7 +1103,7 @@ class MainWindow(QMainWindow):
                   ("dab_notch", "chk_dab", "check"), ("nb", "chk_nb", "check"), ("nb_level", "sl_nb", "value"),
                   ("nr", "chk_nr", "check"), ("nr_strength", "sl_nr", "value"), ("anf", "chk_anf", "check"),
                   ("manual_notch", "chk_notch_m", "check"), ("notch_freq", "sl_notch", "value"),
-                  ("peak_hold", "chk_peak", "check"), ("wf_min", "sp_wmin", "value"), ("wf_max", "sp_wmax", "value"),
+                  ("peak_hold", "chk_peak", "check"), ("gpu", "chk_gpu", "check"),
                   ("wf_rate", "sl_wfr", "value"), ("spots", "chk_spots", "check"), ("cw_decode", "chk_cw", "check"))
 
     def _restore_controls(self):
@@ -1110,11 +1144,14 @@ class MainWindow(QMainWindow):
         return ui
 
     def _refresh_devices(self):
-        cur = self.cmb_dev.currentData() or self.cfg.get("device")
+        # a saved real radio that isn't found right now (unplugged, driver service down) is remembered, so the
+        # simulator that gets listed instead is not saved over it
+        cur = getattr(self, "_missing_dev", None) or self.cmb_dev.currentData() or self.cfg.get("device")
         self.cmb_dev.clear()
         for d in list_devices():
             self.cmb_dev.addItem(d.label, d.key)
         i = self.cmb_dev.findData(cur)
+        self._missing_dev = cur if (i < 0 and cur and not str(cur).startswith("sim")) else None
         self.cmb_dev.setCurrentIndex(i if i >= 0 else 0)      # real hardware is listed before the simulator
 
     # ==================================================================
@@ -1142,8 +1179,9 @@ class MainWindow(QMainWindow):
             self.rx.fs = int(self.cmb_rate.currentData())
             self.rx.attach(dev)
             realtime = getattr(dev, "realtime", True)
-            for w in (self.cmb_rate, self.sl_lna, self.sl_gr):
-                w.setEnabled(realtime)
+            self._dev_realtime = realtime
+            self.cmb_rate.setEnabled(realtime)
+            self._sync_dependent()
             self.freq = self.rx.freq
             self.rx.start()
             self.lbl_dev.setText(dev.label)
@@ -1153,6 +1191,8 @@ class MainWindow(QMainWindow):
             self.chk_notch.setEnabled(dev.has_notch)
             self.chk_dab.setEnabled(dev.has_notch)
             self._apply_device_options(dev)
+            for ms in (700, 2500):
+                QTimer.singleShot(ms, lambda d=dev: self._reapply_hw(d))
             self.sl_gr.setRange(*dev.gain_range)
             self._fill_spans()
             self._gain_changed()
@@ -1170,15 +1210,24 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Device error", str(e))
 
     def _apply_device_options(self, dev):
-        """Re-apply the saved hardware options (HW AGC, bias-T, notches) to a freshly opened device."""
+        """Send the hardware AGC, bias-T and notch settings to a freshly opened device.  Both on AND off are
+        sent, so the radio always matches the boxes (an update sent while the stream is still starting can be
+        lost, so this is repeated shortly after start)."""
         try:
-            if self.chk_hwagc.isChecked():
-                dev.set_agc(True, -50)
+            dev.set_agc(self.chk_hwagc.isChecked(), -50)
             for chk, name in ((self.chk_biast, "bias_t"), (self.chk_notch, "rf_notch"), (self.chk_dab, "dab_notch")):
-                if chk.isChecked() and chk.isEnabled():
-                    dev.set_option(name, True)
+                if chk.isEnabled():
+                    dev.set_option(name, chk.isChecked())
         except Exception:
             pass
+
+    def _reapply_hw(self, dev):
+        """Second pass shortly after the stream starts: gain, AGC and options again, in case the first
+        updates were ignored while the receiver was still initialising."""
+        if self.rx.device is not dev or not self.rx.running:
+            return
+        self._gain_changed()
+        self._apply_device_options(dev)
 
     def _stop_device(self):
         self.btn_rec_a.setChecked(False)
@@ -1186,8 +1235,9 @@ class MainWindow(QMainWindow):
         self.btn_start.setChecked(False)
         self.btn_start.setText("Start")
         self.lbl_dev.setText("No device")
-        for w in (self.cmb_rate, self.sl_lna, self.sl_gr):
-            w.setEnabled(True)
+        self._dev_realtime = True
+        self.cmb_rate.setEnabled(True)
+        self._sync_dependent()
 
     def _open_iq(self):
         p, _ = QFileDialog.getOpenFileName(self, "Open IQ recording", self.rx.rec_dir, "WAV IQ (*.wav)")
@@ -1295,6 +1345,9 @@ class MainWindow(QMainWindow):
         bn = b.name if b else None
         if bn != self._cur_band:
             self._cur_band = bn
+            saved = (self.cfg.get("band_base") or {}).get(bn) if bn else None
+            if saved is not None:
+                self.pan.set_base_frac(saved)            # this band's own noise-floor height
             if hasattr(self, "tbl_dx") and self.chk_dx_band.isChecked():
                 self._dx_refilter()
             self._fit_view_to_band(b)
@@ -1518,6 +1571,36 @@ class MainWindow(QMainWindow):
         self.cmb_span.setCurrentIndex(i)
 
     # ---- display ----------------------------------------------------------------------------------------
+    def _gpu_toggled(self, on):
+        if self.pan.set_gpu(on):
+            return
+        self.chk_gpu.blockSignals(True)
+        self.chk_gpu.setChecked(False)
+        self.chk_gpu.blockSignals(False)
+        self.statusBar().showMessage("GPU display isn't available on this system - using the normal display", 8000)
+
+    def _clip_changed(self, v):
+        self.lbl_clip.setText("off" if v <= 0 else "%d dB" % v)
+        self.pan.set_noise_clip(v)
+
+    def _base_dragged(self, frac):
+        """Remember the noise-floor height for the band we are on."""
+        if self._cur_band:
+            self.cfg.setdefault("band_base", {})[self._cur_band] = round(frac, 4)
+
+    def _wf_tracked(self, lo, hi):
+        for sp, v in ((self.sp_wmin, lo), (self.sp_wmax, hi)):
+            sp.blockSignals(True)
+            sp.setValue(v)
+            sp.blockSignals(False)
+
+    def _levels_tracked(self, ref, rng):
+        """The noise-floor tracker moved the scope: mirror it in the Reference / Range boxes."""
+        for sp, v in ((self.sp_ref, ref), (self.sp_range, rng)):
+            sp.blockSignals(True)
+            sp.setValue(v)
+            sp.blockSignals(False)
+
     def _levels_changed(self):
         self.pan.set_levels(self.sp_ref.value(), self.sp_range.value())
         self.pan.set_wf_levels(self.sp_wmin.value(), self.sp_wmax.value())
@@ -1525,12 +1608,14 @@ class MainWindow(QMainWindow):
     def _autoscale(self):
         if self._last_spec is None:
             return
+        frac = self.pan.base_frac                    # auto-scale must not move the noise-floor handle
         ref, rng, wmin, wmax = self.pan.auto_scale(self._last_spec)
         for s, v in ((self.sp_ref, ref), (self.sp_range, rng), (self.sp_wmin, wmin), (self.sp_wmax, wmax)):
             s.blockSignals(True)
             s.setValue(int(v))
             s.blockSignals(False)
         self._levels_changed()
+        self.pan.set_base_frac(frac)
 
     def _avg_changed(self, *_):
         mode, n = self.cmb_avg.currentData(), self.sl_avg.value()
@@ -1699,7 +1784,30 @@ class MainWindow(QMainWindow):
         self._update_agc_enable()
 
     def _update_agc_enable(self):
-        self.sl_mg.setEnabled(self.cmb_agc.currentText() == "Off")
+        off = self.cmb_agc.currentText() == "Off"
+        self.sl_mg.setEnabled(off)              # manual gain only matters with the software AGC off
+        self.sl_agct.setEnabled(not off)        # AGC level only matters with it on
+
+    def _sync_dependent(self):
+        """Grey out every setting that the current checkbox state makes irrelevant, so nothing can be moved
+        while it is being ignored: it unlocks when the box is unticked/ticked the other way."""
+        realtime = getattr(self, "_dev_realtime", True)
+        agc = self.chk_hwagc.isChecked()
+        # The RSP's hardware AGC only drives the IF gain reduction.  The LNA state is a fixed front-end setting
+        # that stays in force with the AGC on, so only the IF slider is locked.
+        self.sl_gr.setEnabled(realtime and not agc)
+        self.sl_lna.setEnabled(realtime and not agc)
+        # while Auto gain is on there is nothing to adjust: hide the manual controls and show a read-out
+        for w in (self.lbl_gr_t, self.sl_gr, self.lbl_gr, self.lbl_lna_t, self.sl_lna, self.lbl_lna, self.lbl_gain_note):
+            w.setVisible(not agc)
+        self.lbl_auto_gain.setVisible(agc)
+        self._update_auto_gain_label()
+        self.sl_nb.setEnabled(self.chk_nb.isChecked())
+        self.sl_nr.setEnabled(self.chk_nr.isChecked())
+        self.sl_notch.setEnabled(self.chk_notch_m.isChecked())
+        ai_on = getattr(self, "_ai_ok", True) and self.chk_ai.isChecked()
+        for w in (self.sl_ai, self.cmb_ai, self.chk_ai_lvl):
+            w.setEnabled(ai_on)
 
     def _sq_changed(self, x):
         self.rx.demod.squelch_db = float(x)
@@ -1841,12 +1949,118 @@ class MainWindow(QMainWindow):
         else:
             self.smeter.set_value(-130, self.freq)
 
+    def _hwagc_toggled(self, on):
+        dev = self.rx.device
+        if not dev:
+            return
+        dev.set_agc(on, -50)
+        if not on:
+            # the radio keeps whatever gain the AGC last settled on: put the manual gain back
+            self._gain_changed()
+            QTimer.singleShot(300, self._gain_changed)
+
+    def _update_auto_gain_label(self):
+        self.lbl_auto_gain.setText("Auto gain: the radio's AGC sets the IF gain and the app steps the LNA state.\n"
+                                   "Now: IF gain reduction %d dB, LNA state %d.  Untick Auto gain to set them by hand."
+                                   % (self.sl_gr.value(), self.sl_lna.value()))
+        self.lbl_auto_gain.setWordWrap(True)
+
+    def _auto_gain(self):
+        """Fully automatic gain.  The RSP's hardware AGC looks after the IF gain reduction; the LNA state it
+        leaves alone, so it is stepped here: more reduction on overload, or when the AGC is running out of
+        range at the strong end; less when the AGC has been stuck at maximum gain for a while."""
+        dev = self.rx.device
+        if dev is None or not getattr(dev, "realtime", True):
+            return
+        now = time.time()
+        gr = getattr(dev, "agc_gr", None)
+        if gr is not None:                                  # mirror what the AGC is doing
+            gmin, gmax = self.sl_gr.minimum(), self.sl_gr.maximum()
+            if self.sl_gr.value() != gr and gmin <= gr <= gmax:
+                self.sl_gr.blockSignals(True)
+                self.sl_gr.setValue(int(gr))
+                self.sl_gr.blockSignals(False)
+                self.lbl_gr.setText("%d dB" % gr)
+                self._update_auto_gain_label()
+        lna, top = self.sl_lna.value(), self.sl_lna.maximum()
+        if self.rx.overload:
+            self._ag_ovl_t = now
+        since_change = now - getattr(self, "_ag_change_t", 0.0)
+        since_ovl = now - getattr(self, "_ag_ovl_t", 0.0)
+        probe_wait = getattr(self, "_ag_probe_wait", 20.0)
+        step = 0
+        if self.rx.overload and since_change > 1.0:
+            step = 1
+            if getattr(self, "_ag_probing", False):              # the last step down didn't hold:
+                self._ag_probe_wait = min(120.0, probe_wait * 2)  # wait longer before trying again
+            self._ag_probing = False
+        elif gr is not None and lna < top and since_change > 5.0 and gr >= self.sl_gr.maximum() - 2:
+            # the AGC has run out of reduction: the front end is too hot, so take some LNA gain off (after a
+            # few seconds, so a short burst doesn't count)
+            if getattr(self, "_ag_hi_t", None) is None:
+                self._ag_hi_t = now
+            elif now - self._ag_hi_t >= 4.0:
+                step = 1
+                if getattr(self, "_ag_probing", False):
+                    self._ag_probe_wait = min(120.0, probe_wait * 2)
+                self._ag_probing = False
+        elif lna > 0 and since_change > 5.0 and since_ovl >= probe_wait and since_change >= probe_wait:
+            step = -1                                            # quiet for a while: try a bit more gain
+            self._ag_probing = True
+        elif gr is not None and lna > 0 and since_change > 5.0 and since_ovl >= 10.0 \
+                and gr <= self.sl_gr.minimum() + 2:
+            if getattr(self, "_ag_edge_t", None) is None:
+                self._ag_edge_t = now
+            elif now - self._ag_edge_t >= 4.0:                   # the AGC is out of gain: give it more
+                step = -1
+                self._ag_probing = True
+        else:
+            self._ag_edge_t = None
+        if getattr(self, "_ag_probing", False) and since_change > probe_wait * 2 and not self.rx.overload:
+            self._ag_probing = False                              # that level held: probe quickly again later
+            self._ag_probe_wait = 20.0
+        if gr is None or gr < self.sl_gr.maximum() - 2:
+            self._ag_hi_t = None
+        if step and 0 <= lna + step <= top:
+            self._ag_change_t = now
+            self._ag_edge_t = None
+            self._ag_hi_t = None
+            self.sl_lna.blockSignals(True)
+            self.sl_lna.setValue(lna + step)
+            self.sl_lna.blockSignals(False)
+            self.lbl_lna.setText(str(lna + step))
+            self._update_auto_gain_label()
+            self.rx.set_gain(self.sl_gr.value(), self.sl_lna.value())
+            self.statusBar().showMessage("Auto gain: LNA state %d" % (lna + step), 4000)
+
+    def _overload_backoff(self):
+        """With the hardware AGC off nothing stops the front end overloading (the saved gain can be the most
+        sensitive setting).  Step the gain down - IF gain reduction first, then the LNA state - until the
+        overload clears; the user can still set any gain by hand afterwards."""
+        now = time.time()
+        if now - getattr(self, "_ovl_step_t", 0.0) < 1.0:
+            return
+        self._ovl_step_t = now
+        if self.sl_gr.value() < self.sl_gr.maximum():
+            self.sl_gr.setValue(min(self.sl_gr.maximum(), self.sl_gr.value() + 10))
+        elif self.sl_lna.value() < self.sl_lna.maximum():
+            self.sl_lna.setValue(self.sl_lna.value() + 1)
+        else:
+            return
+        self.statusBar().showMessage("Overload - gain reduced to GR %d dB, LNA %d (hardware AGC is off)"
+                                     % (self.sl_gr.value(), self.sl_lna.value()), 6000)
+
     def _slow_tick(self):
         now = dt.datetime.now(dt.timezone.utc)
         self.lbl_utc.setText(now.strftime("%H:%M:%S UTC"))
         self.lbl_local.setText(dt.datetime.now().strftime("%a %d %b  %H:%M local"))
         st = self.rx.stats
         self.lbl_ovl.setText("<b style='color:#ff5050'>OVERLOAD - raise gain reduction</b>" if self.rx.overload else "")
+        if self.rx.running:
+            if self.chk_hwagc.isChecked():
+                self._auto_gain()
+            elif self.rx.overload:
+                self._overload_backoff()
         if self.rx.running:
             self.lbl_load.setText("DSP %d%%  drops %d  %.3f MS/s" % (st["load"] * 100, st["drops"], self.rx.fs / 1e6))
         else:
@@ -1906,11 +2120,11 @@ class MainWindow(QMainWindow):
                   "omnirig": {"enabled": self.chk_rig.isChecked(), "rig": self.cmb_rig.currentIndex() + 1,
                               "follow": self.chk_rig_follow.isChecked(), "control": self.chk_rig_ctl.isChecked()},
                   "region": self.plan, "license": self.license, "lock_tuning": self.lock_tuning, "cw_pitch": self.sp_pitch.value(), "cal_db": self.sp_cal.value(),
-                  "dx": {"hide_us": self.chk_dx_us.isChecked(), "band_only": self.chk_dx_band.isChecked()}, "split": self.sp_split.value(), "autoscale_band": self.chk_autoscale.isChecked(), "focus": dict(self.focus), "ref_db": self.sp_ref.value(), "range_db": self.sp_range.value(),
+                  "dx": {"hide_us": self.chk_dx_us.isChecked(), "band_only": self.chk_dx_band.isChecked()}, "split": self.sp_split.value(), "autoscale_band": self.chk_autoscale.isChecked(), "focus": dict(self.focus), "ref_db": self.sp_ref.value(), "range_db": self.sp_range.value(), "base_frac": self.pan.base_frac, "wf_off": list(self.pan.wf_off), "noise_clip_db": self.sl_clip.value(),
                   "fft_size": self.cmb_fft.currentData(), "avg_mode": self.cmb_avg.currentData(), "avg_n": self.sl_avg.value(), "agc": self.cmb_agc.currentText(), "agc_target_db": self.sl_agct.value(), "wf_palette": self.cmb_pal.currentText(), "trace_color": self.cmb_trace.currentText(), "theme": self.theme_mode, "rec_dir": self.cfg.get("rec_dir", ""), "trace_smooth": self.sl_smooth.value(),
                   "ai_nr": {"enabled": self.chk_ai.isChecked(), "strength": self.sl_ai.value(), "model": self.cmb_ai.currentText(),
                             "auto_level": self.chk_ai_lvl.isChecked()},
-                  "device": self.cmb_dev.currentData() or "", "ui": self._collect_ui()})
+                  "device": getattr(self, "_missing_dev", None) or self.cmb_dev.currentData() or "", "ui": self._collect_ui()})
         c["was_running"] = running
         try:
             config.save(c)

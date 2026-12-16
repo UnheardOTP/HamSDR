@@ -69,6 +69,7 @@ class Demodulator:
                 half = 250
                 lo, hi = c - half, c + half
         self.lo, self.hi = lo, hi
+        self.agc.signal_mode = mode
         self.agc.reset()
         self.apply_filter()
 

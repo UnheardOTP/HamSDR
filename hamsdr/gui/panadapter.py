@@ -4,7 +4,7 @@ import math, time
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import Qt, Signal, QObject, QRectF, QTimer
-from PySide6.QtGui import QColor, QBrush, QPen
+from PySide6.QtGui import QColor, QBrush, QPen, QPainter
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QGraphicsRectItem, QFrame
 
 from ..ham import bands, licenses
@@ -29,6 +29,9 @@ PALETTES = {
     "Ice": [(0.0, (0, 0, 0)), (0.25, (0, 10, 70)), (0.5, (0, 90, 200)), (0.75, (110, 215, 255)), (1.0, (255, 255, 255))],
     "Amber": [(0.0, (0, 0, 0)), (0.25, (60, 20, 0)), (0.5, (170, 75, 0)), (0.75, (255, 170, 40)), (1.0, (255, 240, 190))],
     "Grayscale": [(0.0, (0, 0, 0)), (1.0, (255, 255, 255))],
+    # green phosphor "digital rain": black, deep green, bright green, then a white-green glow for the strongest
+    "Matrix": [(0.0, (0, 0, 0)), (0.18, (0, 22, 4)), (0.4, (0, 90, 20)), (0.62, (0, 190, 50)),
+               (0.82, (40, 255, 90)), (0.93, (170, 255, 190)), (1.0, (235, 255, 240))],
 }
 PALETTE_NAMES = list(PALETTES)
 
@@ -87,6 +90,53 @@ class HamViewBox(pg.ViewBox):
         ev.accept()
 
 
+class BaseHandle(QWidget):
+    """Narrow vertical control beside the spectrum.  Its handle sits at the height where the average
+    noise floor is held on the display; drag it to move the floor up or down."""
+    fracChanged = Signal(float)             # 0 = bottom of the scope, 1 = top
+
+    LO, HI = 0.02, 0.95
+
+    def __init__(self, parent=None, color=(79, 209, 255), tip=None, lo=None, hi=None):
+        super().__init__(parent)
+        self.frac = None
+        self.color = color
+        if lo is not None:
+            self.LO = lo
+        if hi is not None:
+            self.HI = hi
+        self.setFixedWidth(14)
+        self.setCursor(Qt.SizeVerCursor)
+        self.setToolTip(tip or "Noise floor height: the average base of the spectrum stays at the handle.\n"
+                        "Drag up to raise it on the display, down to lower it.")
+
+    def set_frac(self, f):
+        self.frac = f
+        self.update()
+
+    def _from_y(self, y):
+        h = max(self.height(), 1)
+        self.fracChanged.emit(min(self.HI, max(self.LO, 1.0 - y / h)))
+
+    def mousePressEvent(self, e):
+        self._from_y(e.position().y())
+
+    def mouseMoveEvent(self, e):
+        if e.buttons() & Qt.LeftButton:
+            self._from_y(e.position().y())
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(120, 140, 170, 90))
+        p.drawRoundedRect(6, 0, 2, self.height(), 1, 1)
+        if self.frac is not None:
+            y = (1.0 - self.frac) * self.height()
+            p.setBrush(QColor(*self.color, 230))
+            p.drawRoundedRect(1, int(y) - 5, 12, 10, 3, 3)
+
+
 class Panadapter(QWidget):
     tuneRequested = Signal(float)           # absolute Hz
     panRequested = Signal(float)            # delta Hz
@@ -95,11 +145,14 @@ class Panadapter(QWidget):
     passbandEdges = Signal(float, float)    # new absolute low/high edge
     hovered = Signal(float, float)          # freq, dB
     splitChanged = Signal(int)              # spectrum share of the height, percent
+    baseDragged = Signal(float)             # user moved the noise-floor handle (0..1)
+    wfTracked = Signal(int, int)            # waterfall min/max after following the noise floor
+    levelsTracked = Signal(int, int)        # ref, range after the noise-floor tracker moved the scope
 
     def __init__(self, parent=None):
         super().__init__(parent)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setContentsMargins(0, 0, 18, 0)       # right margin holds the base slider
         self.gl = pg.GraphicsLayoutWidget()
         lay.addWidget(self.gl)
         self.ref_db, self.range_db = -30.0, 90.0
@@ -134,6 +187,22 @@ class Panadapter(QWidget):
         self.handle.installEventFilter(self)
         self._dragging = False
         self.gl.ci.layout.setVerticalSpacing(0)
+        # narrow handle beside the spectrum: the noise floor is held at the height you drag it to
+        self.base_handle = BaseHandle(self)
+        self.base_handle.fracChanged.connect(self._base_moved)
+        # second handle beside the waterfall: its brightness ("gain"), independent of the RF gain
+        self.wf_handle = BaseHandle(self, color=(255, 190, 70), lo=0.0, hi=1.0,
+                                    tip="Waterfall gain: drag up for a brighter waterfall, down for a darker one.\n"
+                                        "Independent of the RF gain.")
+        self.wf_handle.fracChanged.connect(self._wf_moved)
+        self.base_frac = None                       # where the noise floor is held (0 bottom .. 1 top)
+        self.floor_est = None                       # slow running estimate of the average noise floor, dB
+        self.locked = None                          # floor level the scale is currently pinned to
+        self.wf_off = (-4.0, 40.0)                  # waterfall min/max relative to the locked noise floor
+        self._wf_sent = None
+        self.noise_clip_db = 0.0                    # trace below floor + this is drawn flat (transceiver-style scope)
+        self._floor_t = 0.0
+        self._gliding = False
 
         for pl in (self.sp, self.band, self.wf):
             pl.setMenuEnabled(False)
@@ -235,11 +304,89 @@ class Panadapter(QWidget):
         self.lut = make_lut(self.palette_name)
         self.img.setLookupTable(self.lut)
 
-    def set_levels(self, ref_db, range_db):
+    def _apply_levels(self, ref_db, range_db):
         self.ref_db, self.range_db = ref_db, range_db
         self.sp.setYRange(ref_db - range_db, ref_db, padding=0)
         self.curve.setFillLevel(ref_db - range_db)
         self._strip_key = None
+
+    def set_levels(self, ref_db, range_db):
+        """Manual levels (spinboxes, auto-scale).  A range-only change keeps the floor where it is held;
+        a new reference level re-derives where the floor sits."""
+        keep = self.locked is not None and self.base_frac is not None and abs(ref_db - self.ref_db) < 1.0
+        self._apply_levels(ref_db, range_db)
+        if keep:
+            self._hold_floor(force=True)
+        elif self.locked is not None:
+            self._set_frac((self._base_level() - (ref_db - range_db)) / range_db)
+
+    def _set_frac(self, f):
+        self.base_frac = min(BaseHandle.HI, max(BaseHandle.LO, f))
+        self.base_handle.set_frac(self.base_frac)
+
+    def set_base_frac(self, f):
+        """Restore the saved floor height (None = take it from the current levels)."""
+        if f is not None:
+            self._set_frac(float(f))
+            self._hold_floor(force=True)
+
+    def _base_moved(self, f):
+        self._set_frac(f)
+        self._hold_floor(force=True)
+        self.baseDragged.emit(self.base_frac)
+
+    def _base_level(self):
+        """dB level of the visible baseline: the locked noise floor plus the noise-clip offset."""
+        return self.locked + self.noise_clip_db
+
+    def set_noise_clip(self, db):
+        self.noise_clip_db = float(db)
+        self._hold_floor(force=True)             # keep the flat baseline at the handle
+
+    def _clip_noise(self, y):
+        """Flatten everything below the clip level onto the baseline (smooth knee), like a transceiver scope
+        that shows signals standing up from a clean floor."""
+        if self.noise_clip_db <= 0 or self.locked is None:
+            return y
+        c = self.locked + self.noise_clip_db
+        d = y - c
+        return (c + 0.5 * (d + np.sqrt(d * d + 2.25))).astype(np.float32)
+
+    def _hold_floor(self, force=False):
+        """Scroll the dB scale so the locked noise floor sits at the handle height."""
+        if self.locked is None or self.base_frac is None:
+            return
+        bottom = self._base_level() - self.base_frac * self.range_db
+        ref = round((bottom + self.range_db) * 10) / 10.0
+        if force or abs(ref - self.ref_db) >= 0.1:
+            self._apply_levels(ref, self.range_db)
+            self.levelsTracked.emit(int(round(ref)), int(round(self.range_db)))
+
+    def _track_floor(self, trace_db):
+        """Hold the average noise floor at the handle.  The floor is measured as a robust low percentile of
+        the trace, averaged over several seconds; the scale itself stays perfectly still while the floor is
+        within a dead-band of its locked value, and only glides when the floor has really moved (gain change,
+        new band)."""
+        now = time.perf_counter()
+        dt = min(max(now - self._floor_t, 0.0), 0.5) if self._floor_t else 0.0
+        self._floor_t = now
+        meas = float(np.percentile(trace_db, 30))
+        if self.floor_est is None:
+            self.floor_est = self.locked = meas
+        else:
+            tau = 0.3 if abs(meas - self.floor_est) > 6.0 else 4.0       # follow big moves fast, small ones slowly
+            self.floor_est += (meas - self.floor_est) * (1.0 - math.exp(-dt / tau))
+            err = self.floor_est - self.locked
+            if abs(err) > 2.0:
+                self._gliding = True
+            if self._gliding:
+                self.locked += err * (1.0 - math.exp(-dt / 0.6))
+                if abs(self.floor_est - self.locked) < 0.4:
+                    self._gliding = False
+        if self.base_frac is None:
+            self._set_frac((self._base_level() - (self.ref_db - self.range_db)) / self.range_db)
+        self._hold_floor()
+        self._follow_floor_wf()
 
     # -- spectrum / waterfall split ---------------------------------------
     def _apply_split(self):
@@ -261,6 +408,12 @@ class Panadapter(QWidget):
         y = r.top() + int(rect.top()) - 3
         self.handle.setGeometry(r.left() + 52, y, max(r.width() - 52, 10), 6)
         self.handle.raise_()
+        sp = self.vb1.sceneBoundingRect()
+        self.base_handle.setGeometry(r.right() + 2, r.top() + int(sp.top()), 14, max(int(sp.height()), 40))
+        self.base_handle.raise_()
+        wf = self.vb3.sceneBoundingRect()
+        self.wf_handle.setGeometry(r.right() + 2, r.top() + int(wf.top()), 14, max(int(wf.height()), 40))
+        self.wf_handle.raise_()
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -287,7 +440,73 @@ class Panadapter(QWidget):
         return super().eventFilter(obj, ev)
 
     def set_wf_levels(self, lo, hi):
+        """Waterfall levels typed or auto-scaled by the user; remembered relative to the noise floor so the
+        waterfall keeps its look when the floor moves (gain change, another band)."""
         self.wf_min, self.wf_max = lo, max(hi, lo + 5)
+        if self.locked is not None:
+            self.wf_off = (self.wf_min - self.locked, self.wf_max - self.locked)
+            self._sync_wf_handle()
+
+    def set_gpu(self, on):
+        """Draw the spectrum and waterfall on the GPU (an OpenGL viewport) with anti-aliased lines.
+        Returns False if OpenGL isn't available here; the display then stays on the normal CPU renderer."""
+        def drop_gl_state():
+            # PlotCurveItem keeps GPU buffers tied to the old viewport; a stale one makes the trace vanish
+            # when the viewport is swapped, so throw it away and let it be rebuilt for the new viewport
+            for c in (self.curve, self.peak_curve):
+                st = getattr(c, "glstate", None)
+                if st is not None:
+                    try:
+                        c.sigPlotChanged.disconnect(st.verticesChanged)
+                    except Exception:
+                        pass
+                    try:
+                        st.cleanup()
+                    except Exception:
+                        pass
+                    c.glstate = None
+        try:
+            drop_gl_state()
+            self.gl.useOpenGL(bool(on))
+            drop_gl_state()
+            for c in (self.curve, self.peak_curve):
+                c.opts["antialias"] = bool(on)
+                c.update()
+            return True
+        except Exception:
+            try:
+                self.gl.useOpenGL(False)
+            except Exception:
+                pass
+            return False
+
+    def set_wf_offsets(self, off):
+        if off and len(off) == 2:
+            self.wf_off = (float(off[0]), float(off[1]))
+        self._sync_wf_handle()
+
+    WF_LO_TOP, WF_LO_BOTTOM = -25.0, 20.0           # waterfall minimum, dB above the floor, at handle top / bottom
+
+    def _sync_wf_handle(self):
+        f = (self.WF_LO_BOTTOM - self.wf_off[0]) / (self.WF_LO_BOTTOM - self.WF_LO_TOP)
+        self.wf_handle.set_frac(min(1.0, max(0.0, f)))
+
+    def _wf_moved(self, f):
+        span = max(self.wf_off[1] - self.wf_off[0], 5.0)
+        lo = self.WF_LO_BOTTOM - f * (self.WF_LO_BOTTOM - self.WF_LO_TOP)
+        self.wf_off = (lo, lo + span)
+        self.wf_handle.set_frac(f)
+        if self.locked is not None:
+            self._follow_floor_wf()
+
+    def _follow_floor_wf(self):
+        lo = self.locked + self.wf_off[0]
+        hi = self.locked + self.wf_off[1]
+        self.wf_min, self.wf_max = lo, max(hi, lo + 5)
+        key = (int(round(self.wf_min)), int(round(self.wf_max)))
+        if key != self._wf_sent:
+            self._wf_sent = key
+            self.wfTracked.emit(*key)
 
     def set_plan(self, plan):
         self.plan = plan
@@ -381,6 +600,8 @@ class Panadapter(QWidget):
             self._strip_key = None
         x = self._xcache
         cx, cdb = self._trace(d)
+        self._track_floor(cdb)
+        cdb = self._clip_noise(cdb)
         self.curve.setData(cx, cdb)
         if self.peak_hold:
             if getattr(self, "peak", None) is None or len(self.peak) != n:
@@ -444,7 +665,7 @@ class Panadapter(QWidget):
 
     # ---- band-plan strip ---------------------------------------------------------------------
     def _update_strip(self, x0, x1):
-        key = (round(x0), round(x1), self.plan, self.show_spots, self.ref_db, self.range_db, self.license)
+        key = (round(x0), round(x1), self.plan, self.show_spots, round(self.ref_db), round(self.range_db), self.license)
         if key == self._strip_key:
             return
         self._strip_key = key
