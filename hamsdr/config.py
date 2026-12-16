@@ -3,7 +3,6 @@ import json, os
 
 DIR = os.path.join(os.path.expanduser("~"), ".hamsdr")
 PATH = os.path.join(DIR, "config.json")
-LOG_PATH = os.path.join(DIR, "logbook.adi")
 REC_DIR = os.path.join(DIR, "recordings")
 
 DEFAULTS = {
@@ -14,7 +13,7 @@ DEFAULTS = {
     "autoscale_band": True, "focus": {"voice": True, "cw": True, "data": True}, "agc_target_db": -3, "wf_palette": "Classic", "trace_color": "Cyan", "theme": "Dark", "rec_dir": "", "trace_smooth": 40, "split": 40, "dx": {"hide_us": True, "band_only": False}, "ref_db": -30, "range_db": 90,
     "fft_size": 16384, "avg_mode": "video", "avg_n": 4,
     "ai_nr": {"enabled": False, "strength": 100, "model": "GTCRN (fast)", "auto_level": True}, "span": 0, "agc": "Med",
-    "window": {},
+    "window": {}, "ui": {},
     "band_stack": {}, "memories": [],
     "station": {"call": "", "grid": "", "name": "", "qth": "", "power": ""},
 }

@@ -31,7 +31,6 @@ Close SDRuno and other SDR apps first - only one program can own the RSP.
   magnified pixels. Click to tune, wheel to step, Ctrl+wheel to zoom, drag to pan, drag the passband box to retune.
 - **Digit-by-digit frequency readout**, VFO A/B, memories, go-to box (`7.074`, `14074k`, `146.52`).
 - **S-meter** in S-units / dBm (S9 = -73 dBm below 30 MHz, -93 dBm above) with calibration offset.
-- **ADIF logbook** (call, RST, name, QTH, comment; frequency/mode/band/time filled in automatically) with ADIF export.
 - **Audio recording** to WAV (choose the save folder in the Receiver panel); IQ WAV files can be played back as a device.
 - UTC + local clock, overload warning, DSP-load indicator.
 
@@ -53,7 +52,7 @@ Defaults to 2.304 MS/s (1.536 MHz analogue bandwidth on the RSP).
 ```
 hamsdr/devices/   SDRplay (ctypes), SoapySDR, IQ-file and simulator back-ends
 hamsdr/dsp/       decimator, FFT filter, AGC, noise blanker/NR/notch, demodulators, spectrum, CW decoder
-hamsdr/ham/       band plans & well-known frequencies, ADIF logbook
+hamsdr/ham/       band plans & well-known frequencies
 hamsdr/receiver.py  engine thread: device -> spectrum + channel DSP -> audio
 hamsdr/gui/       PySide6 + pyqtgraph interface
 ```

@@ -21,7 +21,6 @@ from ..dsp import ainr
 from ..dsp.demod import MODES, FILTER_PRESETS, default_mode_for
 from ..ham import bands, licenses, dxspots
 from ..cat import omnirig
-from ..ham.logbook import Logbook
 from ..receiver import Receiver
 from . import theme
 from .panadapter import Panadapter, PALETTE_NAMES, TRACE_COLORS, TRACE_NAMES, make_lut
@@ -96,7 +95,6 @@ class MainWindow(QMainWindow):
         self.rx.volume = (self.cfg["volume"]) ** 2
         self.rx.cal_db = self.cfg["cal_db"]
         self.rx.demod.cw_pitch = self.cfg["cw_pitch"]
-        self.log = Logbook()
         self.freq = float(self.cfg["freq"])
         self.mode = self.cfg["mode"] if self.cfg["mode"] in MODES else "USB"
         self.plan = self.cfg["region"] if self.cfg["region"] in bands.PLANS else "US"
@@ -320,7 +318,6 @@ class MainWindow(QMainWindow):
         self._dock_spectrum(A.RightDockWidgetArea)
         self._dock_memories(A.LeftDockWidgetArea)
         self._dock_cw(A.BottomDockWidgetArea)
-        self._dock_logbook(A.BottomDockWidgetArea)
         self._dock_rig(A.LeftDockWidgetArea)
         self._dock_dx(A.RightDockWidgetArea)
 
@@ -849,43 +846,6 @@ class MainWindow(QMainWindow):
         f.addWidget(n)
         self.dock_cw = self._dock("CW decoder", w, area, "dock_cw")
 
-    def _dock_logbook(self, area):
-        w = QWidget()
-        f = QHBoxLayout(w)
-        form = QGridLayout()
-        self.lg = {}
-        for i, (k, label, width) in enumerate((("call", "Call", 110), ("rs", "RST sent", 60), ("rr", "RST rcvd", 60),
-                                               ("name", "Name", 110), ("qth", "QTH", 110), ("cmt", "Comment", 220))):
-            form.addWidget(QLabel(label), 0, i)
-            e = QLineEdit()
-            e.setFixedWidth(width)
-            form.addWidget(e, 1, i)
-            self.lg[k] = e
-        self.lg["rs"].setText("59")
-        self.lg["rr"].setText("59")
-        self.lg["call"].setPlaceholderText("W1AW")
-        self.lg["cmt"].returnPressed.connect(self._log_qso)
-        self.lbl_logfm = QLabel("")
-        form.addWidget(self.lbl_logfm, 2, 0, 1, 4)
-        b = QPushButton("Log QSO")
-        b.clicked.connect(self._log_qso)
-        form.addWidget(b, 2, 4)
-        b = QPushButton("Export ADIF…")
-        b.clicked.connect(self._export_adif)
-        form.addWidget(b, 2, 5)
-        fw = QWidget()
-        fw.setLayout(form)
-        f.addWidget(fw)
-        self.tbl_log = QTableWidget(0, 6)
-        self.tbl_log.setHorizontalHeaderLabels(["Date", "UTC", "Call", "Freq MHz", "Mode", "RST"])
-        self.tbl_log.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.tbl_log.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        f.addWidget(self.tbl_log, 1)
-        self.dock_log = self._dock("Logbook", w, area, "dock_log")
-        self.tabifyDockWidget(self.dock_cw, self.dock_log)
-        self.dock_cw.raise_()
-        self._log_refresh()
-
     def _dock_rig(self, area):
         w = QWidget()
         f = QVBoxLayout(w)
@@ -988,7 +948,7 @@ class MainWindow(QMainWindow):
 
     def _build_menu(self):
         m = self.menuBar().addMenu("&File")
-        for text, fn in (("Open IQ recording…", self._open_iq), ("Export ADIF log…", self._export_adif),
+        for text, fn in (("Open IQ recording…", self._open_iq),
                          ("Open recordings folder", self._open_rec_dir)):
             a = QAction(text, self)
             a.triggered.connect(fn)
@@ -1071,7 +1031,7 @@ class MainWindow(QMainWindow):
         self.addAction(self.act_full_exit)
         m.addSeparator()
         for d in (self.dock_dev, self.dock_rx, self.dock_disp, self.dock_spec, self.dock_mem, self.dock_rig, self.dock_dx,
-                  self.dock_cw, self.dock_log):
+                  self.dock_cw):
             m.addAction(d.toggleViewAction())
         m = self.menuBar().addMenu("&Help")
         a = QAction("About / notes", self)
@@ -1101,6 +1061,53 @@ class MainWindow(QMainWindow):
         self._update_agc_enable()
         if self.cfg["ai_nr"]["enabled"] and self.chk_ai.isEnabled():
             self.chk_ai.setChecked(True)
+        self._restore_controls()
+
+    # controls that are saved on exit and restored here: (config key, widget attribute, kind)
+    _PERSISTED = (("muted", "chk_mute", "check"), ("squelch", "sl_sq", "value"), ("manual_gain", "sl_mg", "value"),
+                  ("hw_agc", "chk_hwagc", "check"), ("bias_t", "chk_biast", "check"), ("rf_notch", "chk_notch", "check"),
+                  ("dab_notch", "chk_dab", "check"), ("nb", "chk_nb", "check"), ("nb_level", "sl_nb", "value"),
+                  ("nr", "chk_nr", "check"), ("nr_strength", "sl_nr", "value"), ("anf", "chk_anf", "check"),
+                  ("manual_notch", "chk_notch_m", "check"), ("notch_freq", "sl_notch", "value"),
+                  ("peak_hold", "chk_peak", "check"), ("wf_min", "sp_wmin", "value"), ("wf_max", "sp_wmax", "value"),
+                  ("wf_rate", "sl_wfr", "value"), ("spots", "chk_spots", "check"), ("cw_decode", "chk_cw", "check"))
+
+    def _restore_controls(self):
+        ui = self.cfg.get("ui") or {}
+        for key, attr, kind in self._PERSISTED:
+            if key not in ui:
+                continue
+            w = getattr(self, attr, None)
+            if w is None:
+                continue
+            try:
+                if kind == "check":
+                    w.setChecked(bool(ui[key]))
+                else:
+                    w.setValue(type(w.value())(ui[key]))
+            except Exception:
+                pass
+        name = ui.get("audio_device")
+        if name:
+            i = self.cmb_audio.findText(name)
+            if i >= 0:
+                self.cmb_audio.setCurrentIndex(i)
+        f = ui.get("filter")
+        if f and f.get("mode") == self.mode:
+            self.rx.demod.set_edges(f["lo"], f["hi"])
+            self._sync_edges()
+            self._update_marker()
+
+    def _collect_ui(self):
+        ui = {}
+        for key, attr, kind in self._PERSISTED:
+            w = getattr(self, attr, None)
+            if w is not None:
+                ui[key] = w.isChecked() if kind == "check" else w.value()
+        ui["audio_device"] = self.cmb_audio.currentText() if self.cmb_audio.currentData() is not None else ""
+        d = self.rx.demod
+        ui["filter"] = {"mode": self.mode, "lo": d.lo, "hi": d.hi}
+        return ui
 
     def _refresh_devices(self):
         cur = self.cmb_dev.currentData() or self.cfg.get("device")
@@ -1145,6 +1152,7 @@ class MainWindow(QMainWindow):
             self.chk_biast.setEnabled(dev.has_bias_t)
             self.chk_notch.setEnabled(dev.has_notch)
             self.chk_dab.setEnabled(dev.has_notch)
+            self._apply_device_options(dev)
             self.sl_gr.setRange(*dev.gain_range)
             self._fill_spans()
             self._gain_changed()
@@ -1160,6 +1168,17 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage("Could not start %s: %s" % (key, e), 10000)
             else:
                 QMessageBox.warning(self, "Device error", str(e))
+
+    def _apply_device_options(self, dev):
+        """Re-apply the saved hardware options (HW AGC, bias-T, notches) to a freshly opened device."""
+        try:
+            if self.chk_hwagc.isChecked():
+                dev.set_agc(True, -50)
+            for chk, name in ((self.chk_biast, "bias_t"), (self.chk_notch, "rf_notch"), (self.chk_dab, "dab_notch")):
+                if chk.isChecked() and chk.isEnabled():
+                    dev.set_option(name, True)
+        except Exception:
+            pass
 
     def _stop_device(self):
         self.btn_rec_a.setChecked(False)
@@ -1297,7 +1316,6 @@ class MainWindow(QMainWindow):
         if dev is not None and self.sl_lna.maximum() != dev.lna_count_for(f) - 1:
             self._gain_changed()
         self._update_marker()
-        self.lbl_logfm.setText("%s  %s" % (fmt_hz(f), self.mode))
 
     def goto_band(self, b):
         st = self.cfg["band_stack"].get(b.name)
@@ -1322,7 +1340,6 @@ class MainWindow(QMainWindow):
         if retune:
             self.rx.tune(self.freq)
         self._update_marker()
-        self.lbl_logfm.setText("%s  %s" % (fmt_hz(self.freq), mode))
         self._update_agc_enable()
 
     def _fill_filter_buttons(self):
@@ -1712,35 +1729,6 @@ class MainWindow(QMainWindow):
         self.set_freq(m["freq"], jump=False, keep_mode=True)
         self.pan.clear_waterfall()
 
-    # ---- logbook ----------------------------------------------------------------------------------------
-    def _log_qso(self):
-        call = self.lg["call"].text().strip()
-        if not call:
-            self.statusBar().showMessage("Enter a callsign first", 3000)
-            return
-        self.log.add(call, self.freq, self.mode, self.lg["rs"].text(), self.lg["rr"].text(),
-                     self.lg["name"].text(), self.lg["qth"].text(), self.lg["cmt"].text(), station=self.cfg["station"])
-        for k in ("call", "name", "qth", "cmt"):
-            self.lg[k].clear()
-        self.lg["call"].setFocus()
-        self._log_refresh()
-        self.statusBar().showMessage("Logged %s" % call.upper(), 3000)
-
-    def _log_refresh(self):
-        es = self.log.entries[-200:][::-1]
-        self.tbl_log.setRowCount(len(es))
-        for r, e in enumerate(es):
-            t = e.get("time_on", "")
-            vals = [e.get("qso_date", ""), "%s:%s" % (t[:2], t[2:4]), e.get("call", ""), e.get("freq", ""),
-                    e.get("submode", "") or e.get("mode", ""), "%s/%s" % (e.get("rst_sent", ""), e.get("rst_rcvd", ""))]
-            for c, v in enumerate(vals):
-                self.tbl_log.setItem(r, c, QTableWidgetItem(v))
-
-    def _export_adif(self):
-        p, _ = QFileDialog.getSaveFileName(self, "Export ADIF", "HamSDR_log.adi", "ADIF (*.adi *.adif)")
-        if p:
-            self.log.export(p)
-
     def _station(self):
         d = StationDialog(self.cfg["station"], self)
         if d.exec():
@@ -1922,7 +1910,7 @@ class MainWindow(QMainWindow):
                   "fft_size": self.cmb_fft.currentData(), "avg_mode": self.cmb_avg.currentData(), "avg_n": self.sl_avg.value(), "agc": self.cmb_agc.currentText(), "agc_target_db": self.sl_agct.value(), "wf_palette": self.cmb_pal.currentText(), "trace_color": self.cmb_trace.currentText(), "theme": self.theme_mode, "rec_dir": self.cfg.get("rec_dir", ""), "trace_smooth": self.sl_smooth.value(),
                   "ai_nr": {"enabled": self.chk_ai.isChecked(), "strength": self.sl_ai.value(), "model": self.cmb_ai.currentText(),
                             "auto_level": self.chk_ai_lvl.isChecked()},
-                  "device": self.cmb_dev.currentData() or ""})
+                  "device": self.cmb_dev.currentData() or "", "ui": self._collect_ui()})
         c["was_running"] = running
         try:
             config.save(c)
